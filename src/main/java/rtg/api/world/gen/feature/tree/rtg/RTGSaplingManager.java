@@ -5,14 +5,26 @@ import net.minecraft.block.state.IBlockState;
 import net.minecraft.init.Blocks;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.World;
+import net.minecraftforge.common.util.BlockSnapshot;
 import net.minecraftforge.event.terraingen.SaplingGrowTreeEvent;
 import net.minecraftforge.fml.common.eventhandler.Event;
 import rtg.api.util.Direction;
-import rtg.api.world.deco.*;
+import rtg.api.util.FastDecoContext;
+import rtg.api.world.deco.DecoTree;
+import rtg.api.world.deco.DecoVariableAcacia;
+import rtg.api.world.deco.DecoVariableBirch;
+import rtg.api.world.deco.DecoVariableDarkOak;
+import rtg.api.world.deco.DecoVariableOak;
+import rtg.api.world.deco.DecoVariableSpruce;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Random;
+import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 
 public class RTGSaplingManager {
 	
@@ -93,71 +105,142 @@ public class RTGSaplingManager {
 	}
 	
 	
-	 public static boolean manage(SaplingGrowTreeEvent event) {
-		 
-		final World world = event.getWorld();
-	    final BlockPos pos = event.getPos();
-	    IBlockState saplingBlock = world.getBlockState(pos);
-	        
-		 // is this a sapling we know anything about
+    public static boolean manage(SaplingGrowTreeEvent event) {
+        World world = event.getWorld();
+        if (world.isRemote || FastDecoContext.isActive()) return false;
+        return manage(event, world::getBlockState, (pos, state) -> world.setBlockState(pos, state, 2),
+                (action, trunk, height) -> {
+                    SaplingCounter counter = new SaplingCounter(world, trunk);
+                    return generateCaptured(world, () -> action.generate(
+                            world, event.getRand(), trunk, height, counter.log(), counter.leaves()));
+                });
+    }
 
-	    if (!isSapling(saplingBlock)) return false;
-	    // big enough to use
-        int groupSize = countSaplingGroup(world,pos);
-        
-        if (groupSize == 1) return false; // lone saplings grow as vanilla
-
-
-        
-        
-        //now check to see if this is not in the center of its group
-        //by looking for adjacent directions with more around it
-        
-        BlockPos trunkLocation = pos;
-        // if the sapling is not one that can generate a tree make it ineligible to be the center
-        if (!manages(world.getBlockState(trunkLocation))) {groupSize = 1;}
-        
-        
-        // find the adjacent block with a managed sapling and the largest number adjacent
-        for (Direction direction: Direction.list()) {
-        	BlockPos testLocation = direction.moved(pos);
-        	int testCount = countSaplingGroup(world,testLocation);
-
-            //Logger.info("test size {} {} {}", testCount, pos, testLocation);
-        	if (testCount > groupSize) {
-        		if (manages(world.getBlockState(testLocation))) {
-        		    groupSize = testCount;
-        		    trunkLocation = testLocation;
-        		}
-        		
-        	}
+    private static boolean generateCaptured(World world, BooleanSupplier generate) {
+        ArrayList<BlockSnapshot> outer = world.capturedBlockSnapshots;
+        boolean capturing = world.captureBlockSnapshots;
+        boolean restoring = world.restoringBlockSnapshots;
+        TreeSnapshots changes = new TreeSnapshots();
+        try {
+            world.capturedBlockSnapshots = changes;
+            world.captureBlockSnapshots = true;
+            // breakBlock can trigger drops even before Forge delivers the deferred notifications.
+            world.restoringBlockSnapshots = true;
+            if (!changes.attempt(generate)) return false;
+        } finally {
+            world.capturedBlockSnapshots = outer;
+            world.captureBlockSnapshots = capturing;
+            world.restoringBlockSnapshots = restoring;
         }
-        // center sapling is the controller
-        saplingBlock = world.getBlockState(trunkLocation);
-        // return if there is no action
-        
-        if (!manages(saplingBlock)) return false;
-        
-        
-        // Determine height
-        int actualHeight = 6;
-        actualHeight += (groupSize -2)*5 + event.getRand().nextInt(5);///;
-        
-        // determine log and leaves
 
-        SaplingCounter saplingCounter = new SaplingCounter(world,trunkLocation);
-        
-        IBlockState log = saplingCounter.log();
-        IBlockState leaves = saplingCounter.leaves();
-        // DecoTree set branches by default when the log is set
-        boolean success = actionFor(saplingBlock).generate(world, event.getRand(), trunkLocation, actualHeight, log, leaves);
-        if (!success) return false; // didn't work; let vanilla handle it
-        event.setResult(Event.Result.DENY);
-        // clean up adjacent saplings
-        RTGSaplingManager.finishGeneration(event, world, trunkLocation, saplingBlock);
+        // Bonemeal's outer Forge placement owns its notifications and possible cancellation.
+        if (capturing) {
+            outer.addAll(changes);
+        } else {
+            for (BlockSnapshot change : changes) {
+                BlockPos pos = change.getPos();
+                IBlockState state = world.getBlockState(pos);
+                if (!state.getBlock().hasTileEntity(state)) {
+                    state.getBlock().onBlockAdded(world, pos, state);
+                }
+                world.markAndNotifyBlock(pos, null, change.getReplacedBlock(), state, change.getFlag());
+            }
+        }
         return true;
-        
-	 }
+    }
+
+    static final class TreeSnapshots extends ArrayList<BlockSnapshot> {
+        private BlockPos restoringPos;
+
+        @Override
+        public boolean add(BlockSnapshot change) {
+            // During rollback, capture secondary writes such as leaf decay, but never the undo itself.
+            if (change.getPos().equals(restoringPos)) return false;
+            // Forge records before breakBlock, which could spill a container's contents.
+            if (restoringPos == null && change.getNbt() != null) throw new TileEntityObstruction();
+            return super.add(change);
+        }
+
+        @Override
+        public boolean remove(Object change) {
+            // Forge removes a failed write by value, which can erase an earlier identical snapshot.
+            for (int i = size() - 1; i >= 0; i--) {
+                if (get(i) == change) {
+                    remove(i);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        boolean attempt(BooleanSupplier generate) {
+            boolean success = false;
+            try {
+                success = generate.getAsBoolean();
+                return success;
+            } catch (TileEntityObstruction blocked) {
+                return false;
+            } finally {
+                if (!success) {
+                    while (!isEmpty()) {
+                        BlockSnapshot change = remove(size() - 1);
+                        restoringPos = change.getPos();
+                        change.restore(true, false);
+                    }
+                    restoringPos = null;
+                }
+            }
+        }
+
+        private static final class TileEntityObstruction extends RuntimeException {}
+    }
+
+    @FunctionalInterface
+    interface Generator {
+        boolean generate(RTGSaplingAction action, BlockPos trunk, int height);
+    }
+
+    static boolean manage(SaplingGrowTreeEvent event, Function<BlockPos, IBlockState> read,
+                          BiConsumer<BlockPos, IBlockState> write, Generator generator) {
+        BlockPos pos = event.getPos().toImmutable();
+        int groupSize = countSaplingGroup(read, pos);
+        if (groupSize < 2) return false;
+
+        BlockPos trunk = pos;
+        if (!manages(read.apply(pos))) groupSize = 1;
+        for (Direction direction : Direction.list()) {
+            BlockPos candidate = direction.moved(pos);
+            int count = countSaplingGroup(read, candidate);
+            if (count > groupSize && manages(read.apply(candidate))) {
+                groupSize = count;
+                trunk = candidate;
+            }
+        }
+
+        IBlockState center = read.apply(trunk);
+        RTGSaplingAction action = actionFor(center);
+        if (action == null) return false;
+
+        // Some generators replace the lower trunk before failing a crown placement.
+        Map<BlockPos, IBlockState> originals = new LinkedHashMap<>(groupSize);
+        originals.put(trunk, center);
+        for (Direction direction : Direction.list()) {
+            BlockPos adjacent = direction.moved(trunk);
+            IBlockState state = read.apply(adjacent);
+            if (isSapling(state)) originals.put(adjacent, state);
+        }
+
+        int height = 6 + (groupSize - 2) * 5 + event.getRand().nextInt(5);
+        boolean generated = generator.generate(action, trunk, height);
+        if (generated) event.setResult(Event.Result.DENY);
+        originals.forEach((location, original) -> {
+            IBlockState current = read.apply(location);
+            IBlockState target = SaplingGenerationPolicy.stateAfterGeneration(
+                    generated, original, current, RTGSaplingManager::isSapling, Blocks.AIR.getDefaultState());
+            if (current != target) write.accept(location, target);
+        });
+        return generated;
+    }
 
 	private static class OakSaplingAction extends RTGSaplingAction{
 		// can also produce a Swamp Willow
@@ -214,17 +297,15 @@ public class RTGSaplingManager {
 		}
 	}
 	
-    private static int countSaplingGroup(World world, BlockPos pos) {
-    	if (!isSapling(world.getBlockState(pos))) return  0;
-    	int found = 1;
-    	for (Direction direction: Direction.list()) {
-    		if (isSapling((world.getBlockState(direction.moved(pos))))) {
-    			found++;
-    		}
-    	}
-    	return found;
+    private static int countSaplingGroup(Function<BlockPos, IBlockState> read, BlockPos pos) {
+        if (!isSapling(read.apply(pos))) return 0;
+        int found = 1;
+        for (Direction direction : Direction.list()) {
+            if (isSapling(read.apply(direction.moved(pos)))) found++;
+        }
+        return found;
     }
-    
+
      static boolean obtuseAngle(World world, BlockPos pos) {
     	ArrayList<Direction> found = new ArrayList<>();
     		
@@ -244,7 +325,7 @@ public class RTGSaplingManager {
      
      private static boolean is2x2(World world, BlockPos pos,IBlockState saplingBlock) {
     	 
-    	 if (countSaplingGroup(world,pos)!=4) return false;
+         if (countSaplingGroup(world::getBlockState, pos) != 4) return false;
      	
      	// northeast
      	if (world.getBlockState(pos.north()) == saplingBlock) 
@@ -267,20 +348,6 @@ public class RTGSaplingManager {
      	
      	// none of the above
      	return false;
-     }
-     
-     private static void finishGeneration(SaplingGrowTreeEvent event,World world, BlockPos trunkLocation, IBlockState saplingBlock) {
-         event.setResult(Event.Result.DENY);
-         // Sometimes we have to remove the sapling manually because some trees grow around it, leaving the original sapling.
-         if (isSapling(world.getBlockState(trunkLocation))) {
-             world.setBlockState(trunkLocation, Blocks.AIR.getDefaultState(), 2);
-         }
-     	for (Direction direction: Direction.list()) {
-     		BlockPos adjacent = direction.moved(trunkLocation);
-             if (isSapling(world.getBlockState(adjacent))) {
-                 world.setBlockState(adjacent, Blocks.AIR.getDefaultState(), 2);
-             }
-     	}
      }
      
 }

@@ -1,19 +1,27 @@
 package rtg.api.world.gen.feature.tree.rtg;
 
-import net.minecraft.block.*;
+import net.minecraft.block.Block;
+import net.minecraft.block.BlockDirt;
+import net.minecraft.block.BlockLog;
+import net.minecraft.block.BlockPlanks;
+import net.minecraft.block.BlockSand;
+import net.minecraft.block.BlockSapling;
 import net.minecraft.block.material.Material;
 import net.minecraft.block.state.IBlockState;
 import net.minecraft.init.Blocks;
+import net.minecraft.util.EnumFacing;
 import net.minecraft.util.math.BlockPos;
 import net.minecraft.world.World;
 import rtg.RTGConfig;
 import rtg.api.util.BlockUtil;
 import rtg.api.util.ChunkInfo;
 import rtg.api.world.deco.DecoBase;
+import rtg.api.world.gen.feature.tree.rtg.SaplingGenerationPolicy.Ground;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Random;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 /**
@@ -182,23 +190,21 @@ public abstract class TreeRTG extends AbstractTreeRTG {
     }
 
     protected boolean isGroundValid(World world, BlockPos trunkPos, boolean sandAllowed) {
+        BlockPos below = trunkPos.down();
+        IBlockState ground = world.getBlockState(below);
+        return isGroundValid(ground, sandAllowed, () -> ground.getBlock().canSustainPlant(
+                ground, world, below, EnumFacing.UP, (BlockSapling) Blocks.SAPLING));
+    }
 
-    	BlockPos plantPos = new BlockPos(trunkPos.getX(), trunkPos.getY() - 1, trunkPos.getZ());
-        IBlockState g = world.getBlockState(plantPos);
-        
-        if (g.getBlock().canSustainPlant(g, world, plantPos, net.minecraft.util.EnumFacing.UP, (net.minecraft.block.BlockSapling)Blocks.SAPLING)) return true;
-
-        if (g.getBlock() == Blocks.SAND && !sandAllowed) {
-            return false;
+    boolean isGroundValid(IBlockState state, boolean sandAllowed, BooleanSupplier sustainsSapling) {
+        Ground ground = Ground.OTHER;
+        if (state.getBlock() == Blocks.SAND) {
+            ground = Ground.SAND;
+        } else {
+            Material material = state.getMaterial();
+            if (material == Material.GROUND || material == Material.GRASS) ground = Ground.SOIL;
         }
-
-        for (int i = 0; i < this.validGroundBlocks.size(); i++) {
-            if (g == this.validGroundBlocks.get(i)) {
-                return true;
-            }
-        }
-
-        return false;
+        return SaplingGenerationPolicy.allowsGround(ground, validGroundBlocks.contains(state), sandAllowed, sustainsSapling);
     }
 
     protected boolean isGroundValid(World world, ArrayList<BlockPos> trunkPos) {

@@ -5,8 +5,14 @@ import net.minecraft.block.state.IBlockState;
 import net.minecraft.init.Blocks;
 import net.minecraft.util.BitArray;
 import net.minecraft.world.World;
-import net.minecraft.world.chunk.*;
+import net.minecraft.world.chunk.BlockStateContainer;
+import net.minecraft.world.chunk.BlockStatePaletteHashMap;
+import net.minecraft.world.chunk.BlockStatePaletteLinear;
+import net.minecraft.world.chunk.Chunk;
+import net.minecraft.world.chunk.ChunkPrimer;
+import net.minecraft.world.chunk.IBlockStatePalette;
 import net.minecraft.world.chunk.storage.ExtendedBlockStorage;
+import rtg.mixins.RtgCoreMixinPlugin;
 import rtg.mixins.core.BlockStateContainerAccess;
 import rtg.mixins.core.ChunkPrimerAccess;
 import rtg.mixins.core.ChunkStorageAccess;
@@ -63,24 +69,33 @@ public final class FastChunkAssembler {
 
         Chunk chunk = new Chunk(world, cx, cz);
         try {
-            fill(chunk, primer, world.provider.hasSkyLight());
-            if (VERIFY) {
-                verify(chunk, primer, world, cx, cz);
+            ExtendedBlockStorage[] storages = ((ChunkStorageAccess) chunk).rtgc$getStorageArrays();
+            if (storages.length != 16) {
+                unusable = true;
+            } else {
+                fill(storages, primer, world.provider.hasSkyLight());
+                if (VERIFY) {
+                    verify(chunk, primer, world, cx, cz);
+                }
+                return chunk;
             }
-            return chunk;
         } catch (Throwable t) {
             unusable = true;
             if (!loggedFailure) {
                 loggedFailure = true;
                 rtg.api.util.Logger.warn("FastChunkAssembler 失败，回退原版区块构造: " + t);
             }
-            return new Chunk(world, primer, cx, cz);
         }
+        return new Chunk(world, primer, cx, cz);
     }
 
     private static boolean ensureInit() {
         if (registryPalette != null) {
             return true;
+        }
+        if (RtgCoreMixinPlugin.hasExtendedWorldHeight()) {
+            unusable = true;
+            return false;
         }
         try {
             // 造一个模板容器，onResize 到 registry 模式后把 palette 掏出来复用。
@@ -239,8 +254,7 @@ public final class FastChunkAssembler {
     private static final byte[] LOCAL_IDS = new byte[4096];
     private static final IBlockState[] LOCAL_STATES = new IBlockState[256];
 
-    private static void fill(Chunk chunk, ChunkPrimer primer, boolean hasSkyLight) {
-        ExtendedBlockStorage[] storages = ((ChunkStorageAccess) chunk).rtgc$getStorageArrays();
+    private static void fill(ExtendedBlockStorage[] storages, ChunkPrimer primer, boolean hasSkyLight) {
         int[] intData = null;
         char[] charData = null;
         if (primerIntDataField != null) {

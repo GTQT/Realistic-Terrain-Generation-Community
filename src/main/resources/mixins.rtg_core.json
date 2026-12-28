@@ -1,5 +1,6 @@
 {
   "package": "rtg.mixins",
+  "plugin": "rtg.mixins.RtgCoreMixinPlugin",
   "required": true,
   "refmap": "mixins.rtgc.refmap.json",
   "target": "@env(DEFAULT)",

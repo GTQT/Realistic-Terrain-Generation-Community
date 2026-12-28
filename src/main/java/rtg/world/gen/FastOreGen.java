@@ -13,6 +13,7 @@ import net.minecraft.world.chunk.Chunk;
 import net.minecraft.world.chunk.IBlockStatePalette;
 import net.minecraft.world.chunk.storage.ExtendedBlockStorage;
 import rtg.api.util.FastOreContext;
+import rtg.mixins.RtgCoreMixinPlugin;
 import rtg.mixins.core.BlockStateContainerAccess;
 import rtg.mixins.core.ChunkStorageAccess;
 
@@ -43,6 +44,7 @@ public final class FastOreGen {
 
     private static final boolean ENABLED =
             !"false".equalsIgnoreCase(System.getProperty("rtg.fastOreGen", "true"));
+    private static final boolean EXTENDED_HEIGHT = RtgCoreMixinPlugin.hasExtendedWorldHeight();
 
     /** 逐探针打印掩码不一致的日志（只用于排查内容差异，正常关闭）。 */
     private static final boolean DEBUG = Boolean.getBoolean("rtg.fastOreGenDebug");
@@ -85,7 +87,7 @@ public final class FastOreGen {
 
     /** 只接管原版矿石生成器：谓词是 {@code StonePredicate}、矿石方块来自原版包。 */
     public static boolean canHandle(net.minecraft.world.gen.feature.WorldGenMinable gen) {
-        if (!ENABLED || gen.predicate == null) {
+        if (!ENABLED || EXTENDED_HEIGHT || gen.predicate == null) {
             return false;
         }
         if (!STONE_PREDICATE.equals(gen.predicate.getClass().getName())) {
